@@ -6,6 +6,7 @@
 #include <wctype.h>
 #include <wchar.h>
 #include <locale.h>
+#include <limits.h>
 #include <sys/stat.h>
 
 #include <hunspell.h>
@@ -34,6 +35,8 @@ struct state {
 	int resetlen;
 	char reset[SMALLBUF];
 	mbstate_t mbs;
+	size_t partiallen;
+	char partial[MB_LEN_MAX];
 };
 
 static int check_word(struct state *st)
@@ -72,6 +75,25 @@ static void remember_escape(struct state *st)
 // Print a single line, colorizing unrecognized words with full UTF-8 support
 static void process(struct state *st, const char *buf, size_t len)
 {
+	char *joined = NULL;
+
+	/*
+	 * mbrtowc() consumes an incomplete sequence into mbstate_t.  Keep the
+	 * bytes too, so the word passed to hunspell still contains the complete
+	 * UTF-8 spelling when a read boundary splits a character.
+	 */
+	if (st->partiallen) {
+		joined = malloc(st->partiallen + len);
+		if (!joined)
+			exit(1);
+		memcpy(joined, st->partial, st->partiallen);
+		memcpy(joined + st->partiallen, buf, len);
+		len += st->partiallen;
+		buf = joined;
+		st->partiallen = 0;
+		memset(&st->mbs, 0, sizeof(st->mbs));
+	}
+
 	const char *last = buf;
 
 	while (len > 0) {
@@ -85,6 +107,11 @@ static void process(struct state *st, const char *buf, size_t len)
 			wc = (unsigned char)*buf;
 		} else if (bytes == (size_t)-2) {
 			// Incomplete multi-byte sequence at buffer boundary
+			if (len > sizeof(st->partial))
+				exit(1);
+			memcpy(st->partial, buf, len);
+			st->partiallen = len;
+			memset(&st->mbs, 0, sizeof(st->mbs));
 			break;
 		} else if (bytes == 0) {
 			// NULL character
@@ -197,6 +224,8 @@ static void process(struct state *st, const char *buf, size_t len)
 
 	if (st->state != Word && last < buf)
 		write(1, last, buf - last);
+
+	free(joined);
 }
 
 static void exec_less(char **argv)
